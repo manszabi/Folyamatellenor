@@ -1,0 +1,1 @@
+C:\Users\mansz\Downloads\folyamat_ellenor.bat --modell gemma4:12b
