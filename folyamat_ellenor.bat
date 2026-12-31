@@ -29,7 +29,12 @@ pause
 exit /b 1
 
 :python
-%PY% -c "import psutil, yaml" >nul 2>&1 || %PY% -m pip install psutil pyyaml
-%PY% "%ITT%folyamat_ellenor.py" %ARGOK%
+rem Az -E miatt a Python nem veszi figyelembe a PYTHONPATH változót, amelyet bármelyik program átírhat
+%PY% -E -c "import psutil, yaml" >nul 2>&1 && goto futtat
+%PY% -E -c "import os, sys; sys.exit('--nincs-telepites' not in os.environ.get('ARGOK', ''))" && goto futtat
+%PY% -E -m pip --isolated install psutil pyyaml
+
+:futtat
+%PY% -E "%ITT%folyamat_ellenor.py" %ARGOK%
 echo.
 pause
