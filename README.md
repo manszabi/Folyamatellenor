@@ -14,7 +14,7 @@ A pontszám öt forrásból áll össze. Négyet mások tartanak karban, és eze
 | --- | --- | --- | --- |
 | SigmaHQ Core csomag | 503 felismerő szabály | nyílt közösség, hét karbantartóval | hetente megnézi, van-e új kiadás |
 | VirusTotal | a vírusirtók véleménye a fájlról | a vírusirtók gyártói | minden futáskor, a tiszta eredményt két hétig megjegyzi |
-| Gemma 4 modell, az Ollama futtatja | elolvassa a szkripteket, és magyaráz | Google és Ollama | minden futáskor megnézi, van-e újabb |
+| Gemma 4 modell, az Ollama futtatja | elolvassa a szkripteket, és magyaráz | Google és Ollama | a modellt minden futáskor, magát az Ollamát havonta nézi meg |
 | Windows | digitális aláírások, indítópultok | Microsoft | a Windows frissítéseivel |
 | A program saját része | 20 parancsminta, a nevek, helyek, aláírások és DLL-ek ellenőrzése | senki, Claude írta 2026. december 28-án | nem frissül magától |
 
@@ -66,8 +66,8 @@ Ha csak gyenge jelek vannak, azok együtt sem érhetnek 50-nél többet. Kivéte
 Windows 11 és legalább 3.11-es [Python](https://www.python.org/downloads/) kell hozzá. A Python telepítőjének első ablakában pipáld be az „Add python.exe to PATH” sort.
 
 1. Kattints duplán a `folyamat_ellenor.bat` fájlra a Letöltések mappában, és engedélyezd a rendszergazdai kérést.
-2. Várd meg az öt lépést. Az első futás jóval hosszabb, mert letölti az Ollamát és az AI-modellt (együtt kb. 9 GB, és legalább 15 GB szabad hely kell hozzá), a szabályokat meg egy kis Python-csomagot, és az AI minden szkriptet először olvas.
-3. A végén megnyílik a weblap. A jelentések a program mellett maradnak, a nevük `folyamat_jelentes_` és a dátum. Személyes adat is van bennük, ezért a `.gitignore` kihagyja őket a feltöltésből.
+2. Várd meg az öt lépést. Az első futás jóval hosszabb, mert letölti az Ollamát és az AI-modellt (együtt kb. 9 GB, és legalább 15 GB szabad hely kell hozzá), a szabályokat meg egy kis Python-csomagot, és az AI minden szkriptet először olvas. Később gyorsabb, mert az AI csak azt nézi meg újra, ami változott. A magyarázatait legfeljebb 30 napig jegyzi meg.
+3. A végén megnyílik a weblap. Az ablakban a program ezután még megkérdezi a VirusTotalt a többi fájlról, hogy a következő futáskor már az is számítson. Ezt nem kell megvárnod, az ablakot bármikor bezárhatod. A jelentések a program mellett maradnak, a nevük `folyamat_jelentes_` és a dátum. Személyes adat is van bennük, ezért a `.gitignore` kihagyja őket a feltöltésből.
 
 A kapcsolókat a parancsikon Cél mezőjében, a `.bat` után írhatod be:
 
