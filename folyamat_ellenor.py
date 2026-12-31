@@ -15,8 +15,8 @@ Kézzel:      pip install psutil pyyaml
 Kell hozzá:  Python 3.11 vagy újabb
 
 Amit magától elintéz:
-  Ollama       Minden futáskor megnézi. Ha hiányzik vagy régi, telepíti a
-               legfrissebbet, és letölti a modellt is. Elsőre kb. 9 GB letöltés.
+  Ollama       Ha hiányzik, telepíti, és letölti a modellt is. Elsőre kb. 9 GB
+               letöltés. Havonta megnézi, van-e belőle újabb (az is kb. 2 GB).
   VirusTotal   Induláskor bekéri a kulcsot, ha még nincs mentve (Enter: kihagyás).
                Csak a fájlok hash-ét küldi el, magukat a fájlokat nem.
   Sigma        Hetente letölti a SigmaHQ közösség felismerő szabályait (1,4 MB).
@@ -60,6 +60,7 @@ import ipaddress
 import json
 import math
 import ntpath
+import queue
 import re
 import shutil
 import socket
@@ -73,6 +74,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, StrEnum, auto
@@ -225,25 +227,33 @@ def probal(mit, fuggveny, *arg, alap):
         return alap
 
 
+def halad(szoveg):
+    """Kiírja, hol tart. A következő kiírás ugyanebbe a sorba kerül, ezért a régi szöveg végét is letörli."""
+    print(f"\r  {szoveg:<76}", end="", flush=True)
+
+
 def tar_betolt():
-    """Amit a futások között megjegyez: VirusTotal-eredmények, AI-leírások, látott fájlok."""
+    """Amit a futások között megjegyez: a VirusTotal és az AI válaszai, a látott fájlok, a szabályok."""
     try:
         t = json.loads(TAR_FAJL.read_text("utf-8"))
     except (OSError, ValueError):
         t = {}
     t = t if isinstance(t, dict) else {}
     return {k: t[k] if isinstance(t.get(k), dict) else {}
-            for k in ("vt", "leiras", "szkript", "ismert", "sigma")}
+            for k in ("vt", "leiras", "szkript", "valasz", "ismert", "sigma", "ollama")}
 
 
 def tar_ment(tar):
+    """Igaz, ha sikerült."""
     try:
         TAR_FAJL.parent.mkdir(parents=True, exist_ok=True)
         uj = TAR_FAJL.with_suffix(".uj")
         uj.write_text(json.dumps(tar), "utf-8")
         uj.replace(TAR_FAJL)
+        return True
     except OSError as e:               # pl. épp egy másik program fogja
         print(f"  ! Az eredményeket nem tudtam megjegyezni a következő futásra: {e}")
+        return False
 
 
 # ------------------------------------------------------------- adatszerkezetek
@@ -350,6 +360,17 @@ class Ai:
     sorban: int = 0           # ebből ennyi volt közvetlenül egymás után
     hiba: str = ""            # az utolsó hiba
     leallt: bool = False      # nem érhető el, a hátralévő kérdéseket kihagyja
+
+
+@dataclass(slots=True)
+class VtSor:
+    """A VirusTotal kérdezése egy háttérszálon, amíg a program mással, például az AI-val dolgozik."""
+    gyanus: set[str] = field(default_factory=set)      # a gyanús fájlok hash-e, ezeknek az eredményét megvárja
+    hatravan: set[str] = field(default_factory=set)    # közülük amelyikre még nem jött válasz
+    kimaradt: int = 0                                  # ennyire egy hiba miatt nem is fog jönni
+    hiba: str = "Megszakadt a VirusTotal kérdezése"
+    vege: bool = True                                  # nem jön több válasz
+    valaszok: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)    # (hash, eredmény), a végén None
 
 
 # Az indulók és a korábbi parancsok helyei közül azok, amelyektől a pontszám is függ
@@ -961,14 +982,17 @@ def ps_json(szkript, lista=()):
         os.unlink(fajl)
 
 
-def fajl_adatok(utak):
-    """Aláírás és verzióadatok. Vissza: {út: FajlAdat}"""
+def fajl_adatok(utak, mit="a fájlok aláírása"):
+    """Aláírás és verzióadatok. Vissza: {út: FajlAdat}. Sok fájlt egyszerre legfeljebb négy PowerShell
+    néz át. Ha az egyik nem sikerül, a többi eredménye attól még megmarad."""
     if os.name != "nt" or not utak:
         return {}
-    adat = ps_json(PS_FAJLOK, utak)
+    db = min(4, os.cpu_count() or 1, len(utak) // 40 + 1)     # pár fájl miatt nem éri meg többet indítani
+    with ThreadPoolExecutor(db) as szalak:
+        reszek = list(szalak.map(lambda n: probal(mit, ps_json, PS_FAJLOK, utak[n::db], alap=[]), range(db)))
     mezok = ("allapot", "alairo", "ceg", "leiras", "termek", "eredeti")
     ki = {a["ut"]: FajlAdat(**{k: a.get(k) or "" for k in mezok})
-          for a in (adat if isinstance(adat, list) else [adat]) if a}
+          for adat in reszek for a in (adat if isinstance(adat, list) else [adat]) if a}
     for i in ki.values():               # a fordított Windowson "Cmd.Exe.MUI" az eredeti név
         i.eredeti = re.sub(r"(?i)\.mui$", "", i.eredeti.strip())
     return ki
@@ -1599,6 +1623,11 @@ def elozmeny_tetelek(elozmeny, szabalyok):
 
 
 # --------------------------------------------------------------- VirusTotal
+# Az utolsó négy válasz ideje. Az ingyenes kulcs percenként négy kérdést enged: az első négy azonnal
+# mehet, utána mindig a néggyel korábbi válasz után kell egy percet várni
+VT_VALASZOK = collections.deque(maxlen=4)
+
+
 def curl(*kapcsolok, **kw):
     parancs = [CURL, "--ssl-revoke-best-effort", "--connect-timeout", "20", *kapcsolok]
     try:
@@ -1617,6 +1646,7 @@ def vt_kerdez(sha, kulcs):
     # A kulcs a bemeneten megy át, így nem látszik a futó programok parancssorában
     ki = curl("-sS", "--max-time", "60", "-K", "-", "-w", "\n%{http_code}", VT_URL + sha,
               input=f'header = "x-apikey: {kulcs}"'.encode(), capture_output=True)
+    VT_VALASZOK.append(time.monotonic())
     torzs, _, kod = ki.stdout.decode("utf-8", "replace").rpartition("\n")
     ures = {"ido": time.time(), "rossz": 0, "ossz": 0, "elso": 0, "nev": "", "nagyok": []}
     if kod == "404":
@@ -1724,56 +1754,132 @@ def vt_tarbol(tetelek, tar):
             g.vt = v
 
 
-def vt_sorban(hashek, kulcs, varj, eredmenyek):
-    """Egyesével kérdez, percenként négyet. varj(mp): igaz, ha közben abba kell hagyni. Csak az
-    eredmenyek listába ír, így a háttérben is futhat, amíg a többi rész a tételekkel dolgozik.
-    Vissza: a hiba, ha emiatt hagyta abba."""
-    for sha in hashek:
-        if varj(16):
-            break
-        kod, v, hiba = vt_kerdez(sha, kulcs)
-        if v is None:
-            return {0: "A VirusTotal nem érhető el", 429: "Elfogyott a VirusTotal-keret"}.get(
-                kod, f"VirusTotal-hiba ({kod} {hiba})")
-        eredmenyek.append((sha, v))
-    return ""
+def vt_varakozas():
+    """Ennyi másodperc múlva mehet a következő kérdés."""
+    return max(0, VT_VALASZOK[0] + 61 - time.monotonic()) if len(VT_VALASZOK) == 4 else 0
 
 
-def vt_beir(tetelek, eredmenyek, tar):
-    """A megérkezett eredményeket beírja a tételekhez. Vissza: azok a tételek, amelyek most kaptak."""
-    kaptak = []
-    while eredmenyek:
-        sha, v = eredmenyek.pop(0)
+def vt_sorban(vt, hashek, kulcs):
+    """A háttérszál munkája. A tételekhez nem nyúl, csak a vt.valaszok sorba ír."""
+    try:
+        for sha in hashek:
+            for szunet in (16, 61, 0):
+                time.sleep(vt_varakozas())
+                kod, v, hiba = vt_kerdez(sha, kulcs)
+                if v is not None or kod != 429 and szunet != 16:
+                    break
+                # Hiba után 16 másodperc múlva újra megpróbálja, és onnantól egyenletesen, negyedpercenként
+                # kérdez. Ha a keret akkor is kevés, még egy percet vár. Ha az sem elég, a napi fogyott el
+                VT_VALASZOK.extend(time.monotonic() + szunet - 61 + 61 / 4 * n for n in range(4))
+            if v is None:
+                vt.hiba = {0: "A VirusTotal nem érhető el", 429: "Elfogyott a VirusTotal-keret"}.get(
+                    kod, f"VirusTotal-hiba ({kod} {hiba})")
+                return
+            vt.valaszok.put((sha, v))
+    finally:
+        vt.valaszok.put(None)                        # több válasz nem jön
+
+
+def vt_indit(tetelek, kulcs, tar, limit=25):
+    """Beírja a már ismert eredményeket, a többit egy háttérszálon kérdezi meg: előbb a gyanús fájlokat,
+    a legrosszabbal kezdve, aztán az összes többit. Csak a hash megy ki, maga a fájl nem."""
+    def jelezte(g):
+        """Ennyi vírusirtó jelezte legutóbb, akkor is, ha az az eredmény már lejárt."""
+        return tar["vt"].get(g.sha, {}).get("rossz", 0)
+
+    vt_tarbol(tetelek, tar)
+    gyanus = sorted((g for g in tetelek if g.sha and (g.pont >= 10 or jelezte(g))),
+                    key=lambda g: (-jelezte(g), -g.pont))[:limit]
+    ujak = dict.fromkeys(g.sha for g in gyanus if not g.vt)
+    if len(ujak) < len(gyanus):
+        print(f"  {len(gyanus) - len(ujak)} gyanús fájl eredményét már ismerem.")
+    if ujak:
+        print(f"  {len(ujak)} gyanús fájlt a háttérben kérdezek meg, legfeljebb {len(ujak) // 4 + 1} perc "
+              "(az ingyenes kulcs percenként 4 kérést enged).")
+    else:
+        print("  Nincs ismeretlen gyanús fájl. A többi programot a háttérben nézem meg.")
+    # Az aláíratlanokkal kezdi, és azokkal, amelyekről még sosem kérdezett
+    tobbi = sorted((g for g in tetelek if g.sha and not g.vt),
+                   key=lambda g: (g.info.allapot == "Valid", g.sha in tar["vt"], g.fajta != "futo"))
+    vt = VtSor(set(ujak), set(ujak), vege=False)
+    threading.Thread(target=vt_sorban, daemon=True, args=(
+        vt, list(dict.fromkeys([*ujak, *(g.sha for g in tobbi)])), kulcs)).start()
+    return vt
+
+
+def vt_beir(tetelek, vt, tar, turelem=0):
+    """A megérkezett eredményeket beírja a tételekhez, és újraszámolja a pontjukat. Ha még egy sem jött,
+    legfeljebb ennyi másodpercet vár az elsőre."""
+    while True:
+        try:
+            valasz = vt.valaszok.get(timeout=turelem)
+        except queue.Empty:
+            return
+        if valasz is None:
+            vt.vege, vt.kimaradt, vt.hatravan = True, len(vt.hatravan), set()
+            return
+        turelem, (sha, v) = 0, valasz
         tar["vt"][sha] = v
+        vt.hatravan.discard(sha)
         for g in tetelek:
             if g.sha == sha:
                 g.vt = v
-                kaptak.append(g)
-    return kaptak
+                # Ha ettől más lett a pontszáma, akkor az AI ítélete elavult: nélküle számol, és újra megkérdezi
+                velemeny, elozo, g.ai = g.ai, g.pont, None
+                pontoz(g)
+                if velemeny and g.pont == elozo:
+                    g.ai = velemeny
 
 
-def virustotal(tetelek, kulcs, tar, limit=25):
-    """A gyanús fájlok, a legrosszabb elöl. Csak a hash megy ki, maga a fájl nem."""
-    vt_tarbol(tetelek, tar)
-    gyanus = sorted((g for g in tetelek if g.pont >= 10 and g.sha), key=lambda g: -g.pont)[:limit]
-    ujak = {g.sha: g for g in gyanus if not g.vt}
-    if len(ujak) < len(gyanus):
-        print(f"  {len(gyanus) - len(ujak)} gyanús fájl eredményét már ismerem.")
-    if not ujak:
-        print("  Nincs ismeretlen gyanús fájl. A többi programot az AI munkája közben, a háttérben nézem meg.")
+def vt_megvar(tetelek, vt, tar):
+    """Megvárja a gyanús fájlok eredményét. A többi közül azt írja be, amelyik már megjött."""
+    if vt.hatravan:
+        while vt.hatravan:
+            halad(f"Várok a VirusTotalra, még {len(vt.hatravan)} gyanús fájl van hátra")
+            vt_beir(tetelek, vt, tar, 1)
+        print()
+    vt_beir(tetelek, vt, tar)
+    if len(vt.gyanus) > vt.kimaradt:
+        jelzi = {ntpath.basename(g.fajl): g.vt for g in tetelek if g.sha in vt.gyanus and g.vt and g.vt["rossz"]}
+        print(f"  VirusTotal: {len(vt.gyanus) - vt.kimaradt} gyanús fájl eredménye megjött, "
+              + ("ezeket jelzi vírusirtó: " + ", ".join(f"{nev} ({v['rossz']}/{v['ossz']})"
+                                                        for nev, v in jelzi.items()) if jelzi
+                 else "egyiket sem jelzi vírusirtó") + ".")
+    if vt.kimaradt:
+        print(f"  ! {vt.hiba}, {vt.kimaradt} gyanús fájlt kihagytam.")
+
+
+def vt_tobbi(tetelek, vt, tar):
+    """A weblap már kész, a többi fájl eredménye a következő futáshoz kell. Mindegyiket azonnal elmenti,
+    így az ablakot közben be lehet zárni."""
+    maradek = {g.sha: g for g in tetelek if g.sha and not g.vt}
+    if vt.vege or not maradek:
         return
-    print(f"  {len(ujak)} fájl, legfeljebb {len(ujak) * 16 // 60 + 1} perc "
-          "(az ingyenes kulcs percenként 4 kérést enged)")
-    for n, (sha, g) in enumerate(ujak.items(), 1):
-        eredmeny = []
-        hiba = vt_sorban([sha], kulcs, time.sleep, eredmeny)
-        if hiba:
-            print(f"  ! {hiba}, kihagyom a többit.")
+    print(f"\nA következő futáshoz még megkérdezem a VirusTotalt a többi {len(maradek)} fájlról, ez kb. "
+          f"{len(maradek) // 4 + 1} perc.\nNem kell megvárnod, ezt az ablakot bármikor bezárhatod.")
+    while True:
+        halad(f"Még {len(maradek)} fájl van hátra")
+        try:
+            valasz = vt.valaszok.get(timeout=1)
+        except queue.Empty:
+            continue
+        if valasz is None:
+            break
+        sha, v = valasz
+        # Közben egy másik ablakban is lefuthatott a program: amit az megjegyzett, az is maradjon meg
+        friss = tar_betolt()
+        tar = friss if friss["ismert"] else tar
+        tar["vt"][sha] = v
+        if not tar_ment(tar):
             return
-        vt_beir(tetelek, eredmeny, tar)
-        v = g.vt
-        print(f"  {n}/{len(ujak)} {ntpath.basename(g.fajl)}: "
-              + (f"{v['rossz']}/{v['ossz']} jelzi" if v["ossz"] else "ezt a fájlt még nem látta"))
+        g = maradek.pop(sha)
+        elozo, g.vt = g.pont, v
+        pontoz(g)
+        if g.pont >= 30 and g.pont > elozo:
+            print(f"\n  ! {cim(g)}: {v['ossz']} vírusirtóból {v['rossz']} jelzi a VirusTotalon.\n"
+                  "    Zárd be ezt az ablakot, és indítsd újra a programot, akkor a weblapon is ott lesz.")
+    print(f"\n  ! {vt.hiba}, a maradék {len(maradek)} fájl a következő futásra marad." if maradek
+          else "\n  Kész.")
 
 
 # ------------------------------------------------------------------- Ollama
@@ -1793,7 +1899,7 @@ def ollama_exe():
 
 def ollama_alairas(ut):
     """Üres, ha az Ollama fejlesztője írta alá. Különben az, hogy mi a baj az aláírással."""
-    i = probal("az Ollama aláírása", fajl_adatok, [ut], alap={}).get(ut) or FajlAdat()
+    i = fajl_adatok([ut], "az Ollama aláírása").get(ut) or FajlAdat()
     jo = i.allapot == "Valid" and re.search(r"(^|, )O=Ollama Inc\.(,|$)", i.alairo)
     return "" if jo else f"{i.allapot or 'Nem ellenőrizhető'} {i.alairo}".strip()
 
@@ -1814,26 +1920,27 @@ def szamok(verzio):
     return tuple(map(int, re.findall(r"\d+", verzio)[:3]))
 
 
-def ollama_frissit(exe):
-    """Telepíti a legfrissebb Ollamát, ha nincs fent vagy régebbi."""
+def ollama_frissit(exe, tar):
+    """Telepíti a legfrissebb Ollamát, ha nincs fent vagy régebbi. Igaz, ha most telepítette."""
     # A "latest" cím az aktuális verzió letöltési címére irányít át, ebből olvassuk ki
     cim = curl("-sS", "-o", os.devnull, "-w", "%{redirect_url}", OLLAMA_SETUP,
                capture_output=True).stdout.decode("utf-8", "replace")
     m = re.search(r"/download/v([\d.]+)/OllamaSetup\.exe$", cim)
     if not m:
         print("  ! Nem tudtam lekérdezni a legfrissebb verziót (van internet?).")
-        return
+        return False
     uj, regi = m.group(1), ollama_verzio(exe) if exe else "nincs"
     if exe and not regi:
         print("  ! A telepített Ollama verziója nem olvasható, nem nyúlok hozzá.")
-        return
+        return False
     if exe and szamok(regi) >= szamok(uj):
         print(f"  Az Ollama naprakész ({regi}).")
-        return
+        tar["ollama"]["ido"] = time.time()
+        return False
     print(f"  Telepített Ollama: {regi}, a legfrissebb: {uj}")
     if shutil.disk_usage(APPADAT).free < 15e9:
         print("  ! Legalább 15 GB szabad hely kell a telepítéshez, kihagyom.")
-        return
+        return False
     # A mappa neve ne "ollama"-val kezdődjön: a telepítő a %TEMP%\ollama* mappákat törli
     mappa = os.path.realpath(tempfile.mkdtemp(prefix="fe_"))
     try:
@@ -1841,12 +1948,12 @@ def ollama_frissit(exe):
         print("  Letöltés (kb. 2 GB)...")
         if curl("-fL", "-#", "--retry", "5", "-o", "OllamaSetup.exe", cim, cwd=mappa).returncode:
             print("  ! A letöltés nem sikerült.")
-            return
+            return False
         print("  A telepítő aláírásának ellenőrzése...")
         baj = ollama_alairas(setup)
         if baj:
             print(f"  ! Az aláírás nem megfelelő ({baj}), nem futtatom.")
-            return
+            return False
         print("  Telepítés, ez pár perc...")
         jel = APPADAT / "Ollama" / "upgraded"   # ettől ablak nélkül indul el
         jel.parent.mkdir(parents=True, exist_ok=True)
@@ -1855,25 +1962,18 @@ def ollama_frissit(exe):
         exe = ollama_exe()
         if kod or not exe:
             print(f"  ! A telepítés nem sikerült (kód: {kod}).")
-            return
+            return False
         print(f"  Kész: Ollama {ollama_verzio(exe)}")
+        tar["ollama"]["ido"] = time.time()
         if rendszergazda():
             print("  (A következő bejelentkezésig rendszergazdai joggal fut, utána már simával.)")
+        return True
     finally:
         shutil.rmtree(mappa, ignore_errors=True)
 
 
-def ollama_elokeszit(modell, telepithet):
-    """Ollama és a modell telepítése, frissítése, indítása. Igaz, ha használható."""
-    exe = ollama_exe()
-    baj = ollama_alairas(exe) if exe and rendszergazda() else ""
-    if baj:
-        # A mappáját bármelyik program írhatja: egy hamis ollama.exe rendszergazdai jogot kapna
-        print(f"  ! Az ollama.exe aláírása nem megfelelő ({baj}), rendszergazdaként nem indítom el.")
-        exe = None
-    elif telepithet and WINDOWS:
-        probal("az Ollama frissítése", ollama_frissit, exe, alap=None)
-        exe = ollama_exe()
+def ollama_indit(exe, modell, telepithet, friss):
+    """Elindítja az Ollamát, és letölti a modellt, ha hiányzik. Igaz, ha használható."""
     if not exe and not ollama_fut():
         print("  ! Nincs használható Ollama a gépen, ezért most csak a szabályok döntenek.\n"
               "    Kézi letöltés: https://ollama.com/download")
@@ -1881,11 +1981,12 @@ def ollama_elokeszit(modell, telepithet):
     for n in range(90):
         if ollama_fut():
             break
-        if n == 10:
+        if exe and n == (10 if friss else 0):       # friss telepítés után magától is elindul
             # Bármelyik parancs elindítja a háttérben. Csőbe nem irányítható a kimenete,
             # mert az elindított Ollama nyitva tartaná, és örökre várnánk rá.
             try:
                 subprocess.run([exe, "list"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                continue                             # ez már megvárta, amíg elindul
             except (OSError, subprocess.SubprocessError):
                 pass
         time.sleep(1)
@@ -1901,6 +2002,27 @@ def ollama_elokeszit(modell, telepithet):
     except (OSError, ValueError, http.client.HTTPException) as e:
         print(f"  ! A(z) {modell} modell nem használható: {e}")
         return False
+
+
+def ollama_elokeszit(modell, telepithet, tar):
+    """Ollama és a modell telepítése, frissítése, indítása. Igaz, ha használható."""
+    def frissit():
+        return probal("az Ollama frissítése", ollama_frissit, ollama_exe(), tar, alap=False)
+
+    exe = ollama_exe()
+    baj = ollama_alairas(exe) if exe and rendszergazda() else ""
+    if baj:
+        # A mappáját bármelyik program írhatja: egy hamis ollama.exe rendszergazdai jogot kapna
+        print(f"  ! Az ollama.exe aláírása nem megfelelő ({baj}), rendszergazdaként nem indítom el.")
+        return ollama_indit(None, modell, telepithet, False)
+    frissithet = telepithet and WINDOWS
+    # Minden kiadása kb. 2 GB, ezért csak havonta nézi meg, van-e újabb
+    esedekes = frissithet and (not exe or time.time() - tar["ollama"].get("ido", 0) > 30 * NAP)
+    friss = esedekes and frissit()
+    if ollama_indit(ollama_exe(), modell, telepithet, friss):
+        return True
+    # Lehet, hogy a modellhez újabb Ollama kell. Ha az előbb nem nézte meg, van-e, most megnézi
+    return frissithet and not esedekes and frissit() and ollama_indit(ollama_exe(), modell, telepithet, True)
 
 
 # ------------------------------------------------------------------------ AI
@@ -2081,6 +2203,17 @@ def ai_valasz(ai, utasitas, adat, szerkezet):
     return {}
 
 
+def valasz_kulcs(ai, utasitas, adat):
+    """Ugyanannak a modellnek ugyanarra a kérdésére mindig ugyanaz."""
+    return hashlib.sha256(json.dumps([ai.modell, utasitas, adat], sort_keys=True).encode()).hexdigest()
+
+
+def emlek(tar, kulcs):
+    """Amit az AI erre a kérdésre az elmúlt 30 napban felelt, vagy üres szótár."""
+    v = tar["valasz"].get(kulcs)
+    return v if v and time.time() - v["ido"] < 30 * NAP else {}
+
+
 def szep(szoveg):
     """Az AI szövege egy sorban. A kis modellek néha kínai írásjeleket kevernek a magyarba."""
     if not isinstance(szoveg, str):
@@ -2171,7 +2304,7 @@ def ai_szkriptek(ai, tetelek, tar, keret=20):
         uj = uj[:keret]
     try:
         for n, g in enumerate(uj, 1):
-            print(f"\r  Szkriptek átolvasása: {n}/{len(uj)} ", end="", flush=True)
+            halad(f"Szkriptek átolvasása: {n}/{len(uj)}")
             lap = {"fajl": ntpath.basename(g.szkript), "kod": takar(kivonat(g.szoveg))}
             if g.tovabb:
                 lap["ezt_inditja_tovabb"] = {ntpath.basename(ut): takar(kivonat(sz, 1500, 1000))
@@ -2189,30 +2322,70 @@ def ai_szkriptek(ai, tetelek, tar, keret=20):
             pontoz(g)
 
 
-def ai_iteletek(ai, tetelek, virusirto):
-    """Minden gyanús tételről külön kérdez, így egyszerre csak egy dologra figyel."""
-    for n, g in enumerate(tetelek, 1):
-        print(f"\r  Gyanús tételek magyarázata: {n}/{len(tetelek)} ", end="", flush=True)
-        try:
-            v = ai_valasz(ai, ITELET_UTASITAS, ai_adatlap(g), ITELET_SEMA)
-        except AiLeallt:
+def itelet_kulcs(ai, g):
+    """Amíg ez ugyanaz, a korábbi ítélet is érvényes. Ami minden futáskor más, azt nem nézi: a fájl korát,
+    a kapcsolatok címeit, és a számokat a jelekben meg a programok parancsaiban (pl. --handle=1234)."""
+    lap = ai_adatlap(g)
+    lap["fajl_kora_nap"], lap["kapcsolatok"] = None, sorted({port for _, port in g.halo})
+    lap["jelek"] = [re.sub(r"\d+", "#", j) for j in lap.get("jelek", ())]
+    if g.fajta != "parancs" and not ertelmezo(g.nev):      # ott a parancs maga a kód, minden betűje számít
+        lap["parancsok"] = [re.sub(r"(?i)(?<![\w./:])(?:0x[\da-f]+|\d+)(?![\w./:])", "#", p)
+                            for p in lap.get("parancsok", ())]
+    return valasz_kulcs(ai, ITELET_UTASITAS, [lap, g.sha, g.vt and g.vt["rossz"]])
+
+
+def ai_velemeny(v, g, virusirto):
+    """Az AI válaszából ítélet lesz, amely nem mond ellent a pontszámnak."""
+    itelet = Itelet(v.get("itelet"))
+    if g.pont == 100:
+        itelet = Itelet.VESZELYES
+    elif g.pont >= 60 and itelet != Itelet.VESZELYES:
+        itelet = Itelet.GYANUS
+    elif g.pont < 60 and itelet == Itelet.VESZELYES:
+        itelet = Itelet.GYANUS
+    if itelet == Itelet.GYANUS and g.pont < 30 and g.olvasat and not g.olvasat["jelek"]:
+        itelet = Itelet.ISMERETLEN        # kérdésenként átnézve semmi rosszat nem talált a kódban
+    return Velemeny(itelet, szep(v.get("magyarazat")), teendo(itelet, g, virusirto))
+
+
+def ai_iteletek(ai, tetelek, tar, vt, virusirto, keret):
+    """Minden gyanús tételről külön kérdez, így egyszerre csak egy dologra figyel. Amiről már felelt, és azóta
+    nem változott, azt nem kérdezi újra. Amelyik fájlra a VirusTotal még nem felelt, azt kihagyja, mert azt az
+    eredményt az AI-nak is látnia kell. Vissza: ennyi kérdést tett fel."""
+    def ismert(g):
+        """Igaz, ha megvan a korábbi ítélete. Ilyenkor be is írja."""
+        v = emlek(tar, itelet_kulcs(ai, g))
+        if v:
+            g.ai = ai_velemeny(v, g, virusirto)
+        return bool(v)
+
+    lista = sorted((g for g in tetelek if g.pont >= 10 and not g.ai), key=lambda g: -g.pont)
+    regi = sum(ismert(g) for g in lista if g.sha not in vt.hatravan)
+    lista, n, varo = [g for g in lista if not g.ai][:keret], 0, 0
+    try:
+        while lista:
+            g = lista.pop(0)
+            vt_beir(tetelek, vt, tar)
+            if g.sha in vt.hatravan:
+                varo += 1
+            elif g.pont >= 10 and ismert(g):
+                regi += 1
+            elif g.pont >= 10:
+                n += 1
+                halad(f"Gyanús tételek magyarázata: {n}/{n + varo + sum(x.pont >= 10 for x in lista)}")
+                v = ai_valasz(ai, ITELET_UTASITAS, ai_adatlap(g), ITELET_SEMA)
+                if v:                     # egy félresikerült válasz miatt ne maradjon el a többi
+                    g.ai = ai_velemeny(v, g, virusirto)
+                    if g.ai.magyarazat:
+                        tar["valasz"][itelet_kulcs(ai, g)] = {**v, "ido": time.time()}
+    finally:
+        if n:
             print()
-            raise
-        if not v:
-            continue                      # egy félresikerült válasz miatt ne maradjon el a többi
-        itelet = Itelet(v.get("itelet"))
-        # Az ítélet és a pontszám ne mondjon ellent egymásnak
-        if g.pont == 100:
-            itelet = Itelet.VESZELYES
-        elif g.pont >= 60 and itelet != Itelet.VESZELYES:
-            itelet = Itelet.GYANUS
-        elif g.pont < 60 and itelet == Itelet.VESZELYES:
-            itelet = Itelet.GYANUS
-        if itelet == Itelet.GYANUS and g.pont < 30 and g.olvasat and not g.olvasat["jelek"]:
-            itelet = Itelet.ISMERETLEN    # kérdésenként átnézve semmi rosszat nem talált a kódban
-        g.ai = Velemeny(itelet, szep(v.get("magyarazat")), teendo(itelet, g, virusirto))
-    if tetelek:
-        print()
+        if regi:
+            print(f"  {regi} gyanús tétel nem változott, ezek magyarázatát már ismerem.")
+    if varo:
+        print(f"  {varo} tételre a VirusTotal még nem felelt, ezekre a végén térek vissza.")
+    return n
 
 
 # A Windows leggyakoribb részei. Ezeket jobb pontosan tudni, mint az AI-tól kérdezni
@@ -2357,7 +2530,7 @@ def ai_leirasok(ai, tetelek, tar, keret=300):
             if time.time() > hatar:
                 print(f"\n  A maradék {len(uj) - n} program leírása a következő futásra marad.", end="")
                 break
-            print(f"\r  Programok leírása: {n}/{len(uj)} ", end="", flush=True)
+            halad(f"Programok leírása: {n}/{len(uj)}")
             adag = uj[n:n + 12]
             valasz = ai_valasz(ai, LEIRAS_UTASITAS, [
                 {"id": i, "nev": g.nev, "kiado": kiado(g), "leiras": g.info.leiras}
@@ -2373,13 +2546,20 @@ def ai_leirasok(ai, tetelek, tar, keret=300):
             g.mi_ez = "" if sz.lower().startswith("nem ismerem") else sz
 
 
-def ai_osszegzes(ai, komolyak):
-    """Két-három mondat a komoly találatokról. Ha nincs ilyen, nem kell az AI-t kérdezni."""
+def ai_osszegzes(ai, komolyak, tar):
+    """Két-három mondat a komoly találatokról. Ha nincs ilyen, vagy azóta nem változtak, nem kérdez."""
     adat = [{"nev": cim(g), "itelet": g.ai.itelet, "magyarazat": g.ai.magyarazat}
             for g in komolyak if g.ai][:12]
-    v = ai_valasz(ai, OSSZEGZES_UTASITAS, {"talalatok": adat}, sema(osszegzes=SZOVEG)) if adat else {}
-    sz = szep(v.get("osszegzes"))
-    return sz if len(sz) > 20 else ""          # a kis modell néha félbehagyja
+    if not adat:
+        return ""
+    kulcs = valasz_kulcs(ai, OSSZEGZES_UTASITAS, adat)
+    v = emlek(tar, kulcs)
+    if not v:
+        v = ai_valasz(ai, OSSZEGZES_UTASITAS, {"talalatok": adat}, sema(osszegzes=SZOVEG))
+        if len(szep(v.get("osszegzes"))) <= 20:          # a kis modell néha félbehagyja
+            return ""
+        tar["valasz"][kulcs] = {**v, "ido": time.time()}
+    return szep(v["osszegzes"])
 
 
 def ai_lepes(fuggveny, *arg):
@@ -2641,7 +2821,7 @@ def rangsor(tetelek):
     """Újraszámolja a pontokat, és a legsúlyosabbat teszi előre."""
     for g in tetelek:
         pontoz(g)
-    tetelek.sort(key=lambda g: (-g.pont, cim(g).lower()))
+    tetelek.sort(key=lambda g: (-g.pont, cim(g).lower(), g.exe, g.szkript))
 
 
 def beallitas_tetelek(rendszer, elteritok):
@@ -2757,15 +2937,10 @@ def main():
     ujak = ujdonsagok(tetelek, tar)
 
     print("[3/5] VirusTotal...")
-    allj, hatter, erkezett = threading.Event(), None, []
+    vt = VtSor()
     if kulcs:
-        probal("a VirusTotal", virustotal, tetelek, kulcs, tar, alap=None)
-        rangsor(tetelek)
-        tobbi = sorted((g for g in tetelek if g.sha and not g.vt),
-                       key=lambda g: (g.info.allapot == "Valid", g.fajta != "futo"))
-        hatter = threading.Thread(target=vt_sorban, daemon=True, args=(
-            list(dict.fromkeys(g.sha for g in tobbi)), kulcs, allj.wait, erkezett))
-        hatter.start()
+        vt = probal("a VirusTotal", vt_indit, tetelek, kulcs, tar, alap=vt)
+        rangsor(tetelek)                  # a korábbról ismert eredmények már számítanak
     else:
         print("  Kihagyva.")
     tar_ment(tar)
@@ -2778,9 +2953,9 @@ def main():
         print("  ! Nincs beállítva az ANTHROPIC_API_KEY.")
         ai.mod = "none"
     if ai.mod == "ollama" and not probal(
-            "az Ollama", ollama_elokeszit, ai.modell, not arg.nincs_telepites, alap=False):
+            "az Ollama", ollama_elokeszit, ai.modell, not arg.nincs_telepites, tar, alap=False):
         ai.mod = "none"
-    osszegzes = ""
+    osszegzes, kerdesek = "", 0
     leirasok(tetelek)
     if ai.mod == "none":
         print("  Kihagyva, csak a szabályok döntenek.")
@@ -2788,26 +2963,19 @@ def main():
         print(f"  Modell: {ai.modell} " + ("(az adatok az Anthropichoz mennek)" if ai.mod == "claude"
                                            else "(helyben, a gépeden fut)"))
         ai_lepes(ai_szkriptek, ai, tetelek, tar)
-        vt_beir(tetelek, erkezett, tar)          # amire közben a VirusTotal felelt, arról már az AI is tudjon
+        vt_beir(tetelek, vt, tar)                # amire közben a VirusTotal felelt, arról már az AI is tudjon
         rangsor(tetelek)
-        ai_lepes(ai_iteletek, ai, [g for g in tetelek if g.pont >= 10][:20], virusirto)
+        tar_ment(tar)                            # ha közben bezárják az ablakát, ne vesszen el, amit már tud
+        kerdesek = ai_lepes(ai_iteletek, ai, tetelek, tar, vt, virusirto, 20) or 0
         ai_lepes(ai_leirasok, ai, tetelek, tar)
-    if hatter:
-        allj.set()
-        hatter.join(70)
-        for g in vt_beir(tetelek, erkezett, tar):
-            # Ha ettől más lett a pontszáma, akkor az AI ítélete elavult: nélküle számol, és újra megkérdezi
-            velemeny, elozo, g.ai = g.ai, g.pont, None
-            pontoz(g)
-            if velemeny and g.pont == elozo:
-                g.ai = velemeny
-        kesok = sorted((g for g in tetelek if g.pont >= 10 and not g.ai), key=lambda g: -g.pont)[:10]
-        if kesok and ai.mod != "none":
-            ai_lepes(ai_iteletek, ai, kesok, virusirto)
+        tar_ment(tar)
+    vt_megvar(tetelek, vt, tar)
+    if kulcs and ai.mod != "none":        # amire az előbb még várni kellett, és aminek azóta más a pontszáma
+        ai_lepes(ai_iteletek, ai, tetelek, tar, vt, virusirto, 30 - kerdesek)
     rangsor(tetelek)                      # az AI véleményével együtt ez a végleges pontszám
     komoly = [g for g in tetelek if fontos(g)]
     if komoly and ai.mod != "none":
-        osszegzes = ai_lepes(ai_osszegzes, ai, komoly)
+        osszegzes = ai_lepes(ai_osszegzes, ai, komoly, tar)
     if ai.rossz and not ai.leallt:
         print(f"  {ai.rossz} kérdésre nem felelt jól az AI. Az utolsó hiba: {ai.hiba}")
     if ai.mod == "ollama":
@@ -2815,7 +2983,8 @@ def main():
             post(OLLAMA_URL + "/api/generate", {"model": ai.modell, "keep_alive": 0}, timeout=60)
         except (OSError, ValueError, http.client.HTTPException):
             pass
-    tar["vt"] = {k: v for k, v in tar["vt"].items() if time.time() - v["ido"] < 60 * NAP}
+    for k, nap in (("vt", 60), ("valasz", 30)):
+        tar[k] = {x: v for x, v in tar[k].items() if time.time() - v["ido"] < nap * NAP}
     for k in ("leiras", "szkript"):       # csak a legutóbbi ezret őrzi meg
         tar[k] = dict([*tar[k].items()][-1000:])
     tar_ment(tar)
@@ -2848,8 +3017,9 @@ def main():
                    "kerülnek sorra. A többi ellenőrzés ezeket is megnézte.")
     if kulcs:
         mit.append(f"{ismert} fájl VirusTotal-eredményét a {kerdezheto} nem microsoftosból."
-                   + (" A többi a következő futásokkor kerül sorra, a már ismerteket megjegyzi."
-                      if ismert < kerdezheto else ""))
+                   + ("" if ismert >= kerdezheto else " A többi a következő futáskor kerül sorra." if vt.vege else
+                      " A többit a weblap megnyitása után kérdezi le, amíg az ablaka nyitva van. Ezek a következő "
+                      "futáskor már számítanak."))
     if virusirto:
         mit.append(f"Az aktív vírusirtód: {virusirto}.")
     if HIANYZO:
@@ -2875,6 +3045,7 @@ def main():
             subprocess.Popen([SYSROOT + r"\explorer.exe", str(ut)])
         else:
             webbrowser.open(ut.as_uri())
+    vt_tobbi(tetelek, vt, tar)
 
 
 if __name__ == "__main__":
