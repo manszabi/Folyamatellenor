@@ -20,10 +20,10 @@ echo Rendszergazdai jog nélkül folytatom, így néhány folyamat adatai nem l�
 
 :indul
 set "PY=py -3"
-%PY% -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>&1 && goto python
+%PY% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1 && goto python
 set "PY=python"
-%PY% -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>&1 && goto python
-echo Nem találok Pythont a gépen. Innen telepítsd: https://www.python.org/downloads/
+%PY% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1 && goto python
+echo Nem találok legalább 3.11-es Pythont a gépen. Innen telepítsd: https://www.python.org/downloads/
 echo A telepítő első ablakában pipáld be az "Add python.exe to PATH" sort, aztán indítsd újra ezt.
 pause
 exit /b 1
