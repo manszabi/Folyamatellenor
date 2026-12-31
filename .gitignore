@@ -1,0 +1,3 @@
+# A jelentésekben személyes adat van: programok, parancsok, hálózati címek
+folyamat_jelentes_*.html
+__pycache__/

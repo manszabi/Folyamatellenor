@@ -20,16 +20,21 @@ echo Rendszergazdai jog nélkül folytatom, így néhány folyamat adatai nem l�
 
 :indul
 set "PY=py -3"
-%PY% -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>&1 && goto python
+%PY% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1 && goto python
 set "PY=python"
-%PY% -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>&1 && goto python
-echo Nem találok Pythont a gépen. Innen telepítsd: https://www.python.org/downloads/
+%PY% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1 && goto python
+echo Nem találok legalább 3.11-es Pythont a gépen. Innen telepítsd: https://www.python.org/downloads/
 echo A telepítő első ablakában pipáld be az "Add python.exe to PATH" sort, aztán indítsd újra ezt.
 pause
 exit /b 1
 
 :python
-%PY% -c "import psutil, yaml" >nul 2>&1 || %PY% -m pip install psutil pyyaml
-%PY% "%ITT%folyamat_ellenor.py" %ARGOK%
+rem Az -E miatt a Python nem veszi figyelembe a PYTHONPATH változót, amelyet bármelyik program átírhat
+%PY% -E -c "import psutil, yaml" >nul 2>&1 && goto futtat
+%PY% -E -c "import os, sys; sys.exit('--nincs-telepites' not in os.environ.get('ARGOK', ''))" && goto futtat
+%PY% -E -m pip --isolated install psutil pyyaml
+
+:futtat
+%PY% -E "%ITT%folyamat_ellenor.py" %ARGOK%
 echo.
 pause
