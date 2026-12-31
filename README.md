@@ -112,8 +112,9 @@ nem csökkentheti.
 Indítás és használat
 1. Kattints duplán a folyamat_ellenor.bat fájlra a Letöltések mappában, és engedélyezd 
 a rendszergazdai kérést.
-2. Várd meg az öt lépést. Az első futás pár perccel hosszabb, mert letölti a szabályokat és 
-egy kis Python-csomagot, és az AI minden szkriptet először olvas.
+2. Várd meg az öt lépést. Az első futás jóval hosszabb, mert letölti az Ollamát és az 
+AI-modellt (együtt kb. 9 GB, és legalább 15 GB szabad hely kell hozzá), a szabályokat meg egy 
+kis Python-csomagot, és az AI minden szkriptet először olvas.
 3. A végén megnyílik a weblap. A jelentések a program mellett maradnak, a nevük 
 folyamat_jelentes_ és a dátum.
 A kapcsolókat a parancsikon Cél mezőjében, a .bat után írhatod be:
@@ -141,9 +142,10 @@ GitHub, Ollama, Python-csomagtár
 semmi, onnan csak letölt
 Az ingyenes VirusTotal-kulcs napi 500 és percenként 4 kérdést enged, és üzleti célra nem 
 használható.
-A megjegyzett eredmények és a VirusTotal-kulcsod a %LOCALAPPDATA%\folyamat_ellenor 
-mappában vannak, a kulcs titkosítatlanul. A mappát bármikor törölheted. A program ilyenkor 
-elölről kezdi, és újra bekéri a kulcsot.
+A VirusTotal-kulcsod a %LOCALAPPDATA%\folyamat_ellenor mappában van, titkosítatlanul. A 
+megjegyzett eredmények rendszergazdaként futtatva a C:\Program Files\folyamat_ellenor 
+mappába kerülnek, hogy más program ne írhassa át őket, különben a kulcs mellé. Mindkét 
+mappát bármikor törölheted. A program ilyenkor elölről kezdi, és újra bekéri a kulcsot.
 Mit nem tud
 • 
 • 
