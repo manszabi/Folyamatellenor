@@ -202,56 +202,6 @@ KULSO_CIM = re.compile(rf"(?:https?|wss?|ftp)://(?!localhost|\d)|[/\"'\s@]{KULSO
                        r"[\"'](?:[\w-]+\.)+(?:com|net|org|info|io|me|top|xyz|ru|cn|cc|pw|site|online|shop|hu)"
                        r"[\"':/]", re.I)
 
-# (melyik programnál, minta, pont, magyarázat)
-# None: bárhol, a szkriptek szövegében is. PARANCS: bármelyik programnál, de csak a parancssorban
-PARANCS = "parancssor"
-OSSZEKUSZALT = "Szándékosan összekuszált parancs"       # két szabálynál is ez áll, így együtt egynek számítanak
-PARANCS_SZABALYOK = [
-    ({"powershell.exe", "pwsh.exe"}, r"\s[-/]w(in\w*)?\s+(hidden|1)\b", 15,
-     "A PowerShell rejtett ablakban fut"),
-    ({"mshta.exe"}, r"https?:|javascript:|vbscript:", 50,
-     "Az mshta távoli vagy beágyazott szkriptet futtat"),
-    ({"rundll32.exe"}, r"javascript:|https?:", 50, "A rundll32 szkriptet vagy webcímet futtat"),
-    ({"regsvr32.exe"}, r"/i:\s*https?:", 55, "A regsvr32 netről tölt be szkriptet"),
-    ({"certutil.exe"}, r"urlcache|-decode", 45, "A certutil letöltésre vagy dekódolásra fut"),
-    ({"bitsadmin.exe"}, r"/transfer", 30, "A bitsadmin fájlt tölt le vagy fel"),
-    (None, r"stratum\+(tcp|ssl)://|--donate-level", 60, "Kriptobányászra utaló beállítás"),
-    (None, r"(downloadstring|downloadfile|invoke-webrequest|invoke-restmethod|\b(iwr|irm|curl|"
-           r"wget)\b).{0,1000}(\biex\b|invoke-expression|\|\s*(cmd|powershell|pwsh)\b)|"
-           r"(\biex\b|invoke-expression).{0,1000}(downloadstring|invoke-webrequest|invoke-restmethod|"
-           r"\b(iwr|irm|curl|wget)\b)", 20, "Netről letöltött szkriptet azonnal futtat"),
-    (None, r"frombase64string.{0,1000}(\biex\b|invoke-expression|reflection\.assembly|\]::load)", 45,
-     "Elrejtett PowerShell-kódot csomagol ki és futtat"),
-    (None, r"\\(chrome|edge|brave-browser|opera software|firefox)\\.{0,300}(\\cookies|local state)|"
-           r"[\"'\\/]login data\b|\bkey4\.db\b|\blogins\.json\b|\bwallet\.dat\b", 45,
-     "A böngészőben mentett jelszavakhoz vagy sütikhez nyúl"),
-    (None, r"\b(exec|eval)\s*\(.{0,200}(b64decode|b85decode|zlib\.decompress|marshal\W{1,4}loads|"
-           r"bytes\.fromhex|lzma\.decompress|\batob\s*\(|string\.fromcharcode)", 45,
-     "Elrejtett kódot csomagol ki és futtat"),
-    (None, r"(?s)\A(?=.*(set-clipboard|setclipboard|pyperclip|clipboard\.|a_clipboard))"
-           r"(?=.*\b(bc1[a-z0-9]{25,60}|0x[a-f0-9]{40}|t[1-9a-z]{33})\b)", 45,
-     "A vágólapra másolt pénztárcacímet a sajátjára cserélheti"),
-    (None, r"set-mppreference\s[^\n]{0,200}-disable\w+\s+(\$true|1)|add-mppreference\s+-exclusion|"
-           r"\bdisableantispyware\b", 45, "Kikapcsolja vagy kijátssza a Windows vírusvédelmét"),
-    (None, r"\bvssadmin(\.exe)?\s+delete\s+shadows|\bwbadmin(\.exe)?\s+delete\s|"
-           r"\bshadowcopy\s+delete\b|recoveryenabled\s+no\b", 60,
-     "Törli a biztonsági másolatokat, ahogy a zsarolóvírusok"),
-    (None, r"\bmsiexec(\.exe)?\b.{0,1000}(?:[\s\"'=]|/i)https?://|\bmshta(\.exe)?\s+\S*https?://", 45,
-     "Netről futtat telepítőt vagy szkriptet"),
-    # A "conhost --headless --width 80" alakot maga a Windows indítja a terminálokhoz, az rendben van
-    (None, r"\bconhost(\.exe)?[\"']?\s+--headless\s+(?!-)\S", 45,
-     "Láthatatlan konzolablakban futtat parancsot"),
-    (PARANCS, r"(\^[a-z]){4,}", 45, OSSZEKUSZALT),
-    # Betűnként összerakott parancs. Dátum formázásához is használják, de ott hat elég
-    (None, r"(?:%\w+:~-?\d+,\d+%.*?){8,}", 45, OSSZEKUSZALT),
-    (None, rf"{IP_CIM}.{{0,1000}}(\biex\b|\|\s*cmd|mshta|start\s)|"
-           rf"(\biex\b|mshta|\bmsiexec\b).{{0,1000}}{IP_CIM}", 35,
-     "Név nélküli, csak számokból álló címről tölt le"),
-    (PARANCS, r"(powershell|mshta|cmd|curl|msiexec|\biex\b).{0,1000}(captcha|not a robot|nem vagyok robot|"
-              r"verification id|cloudflare\W+(verif|security|challenge|ray)|ray id|human verif)", 60,
-     "Álcaptchás átverés parancsa (ClickFix)"),
-]
-
 # A Windows gyári, szkriptet futtató feladatai
 GYARI_FELADAT = re.compile(r"(?i)^microsoft\\windows\\(nettrace\\gathernetworkinfo\|.*\\system32\\"
                            r"gathernetworkinfo\.vbs\"?\s*$|smb\\uninstallsmb1\w+task\|.*\\modules\\smbshare\\"
@@ -304,8 +254,10 @@ class Forras(Enum):
     AI = auto()           # az AI találta, amikor átolvasta a szkriptet
 
 
-class Jel(NamedTuple):
-    """Egy gyanús vagy megnyugtató jel. A szövegét csak kiírja, a pontozás a többi mezőből dönt."""
+@dataclass(slots=True, frozen=True, eq=False)
+class Jel:
+    """Egy gyanús vagy megnyugtató jel. A szövegét csak kiírja, a pontozás a többi mezőből dönt.
+    Két jel csak akkor azonos, ha ugyanaz az objektum: ami több indításnál is előjöhet, az ezért állandó."""
     pont: int
     szoveg: str
     fajl: bool = False    # a fájl ismeretlenségéről szól, amit egy jó VirusTotal-eredmény enyhíthet
@@ -321,7 +273,8 @@ class Itelet(StrEnum):
 
     @classmethod
     def _missing_(cls, value):
-        return cls.ISMERETLEN      # ha az AI mást írt
+        """Az AI néha más kis- és nagybetűkkel írja. Ha egészen mást írt, az ismeretlennek számít."""
+        return next((i for i in cls if i == str(value).strip().lower()), cls.ISMERETLEN)
 
 
 class Velemeny(NamedTuple):
@@ -1387,15 +1340,69 @@ def regota(masodperc):
             else f"{nap:.0f} napja")
 
 
+# (melyik programnál, minta, a jele)
+# None: bárhol, a szkriptek szövegében is. PARANCS: bármelyik programnál, de csak a parancssorban
+PARANCS = "parancssor"
+# Két szabály közös jele, így együtt is csak egynek számítanak
+OSSZEKUSZALT = Jel(45, "Szándékosan összekuszált parancs")
+PARANCS_SZABALYOK = [
+    ({"powershell.exe", "pwsh.exe"}, r"\s[-/]w(in\w*)?\s+(hidden|1)\b",
+     Jel(15, "A PowerShell rejtett ablakban fut")),
+    ({"mshta.exe"}, r"https?:|javascript:|vbscript:",
+     Jel(50, "Az mshta távoli vagy beágyazott szkriptet futtat")),
+    ({"rundll32.exe"}, r"javascript:|https?:", Jel(50, "A rundll32 szkriptet vagy webcímet futtat")),
+    ({"regsvr32.exe"}, r"/i:\s*https?:", Jel(55, "A regsvr32 netről tölt be szkriptet")),
+    ({"certutil.exe"}, r"urlcache|-decode", Jel(45, "A certutil letöltésre vagy dekódolásra fut")),
+    ({"bitsadmin.exe"}, r"/transfer", Jel(30, "A bitsadmin fájlt tölt le vagy fel")),
+    (None, r"stratum\+(tcp|ssl)://|--donate-level", Jel(60, "Kriptobányászra utaló beállítás")),
+    (None, r"(downloadstring|downloadfile|invoke-webrequest|invoke-restmethod|\b(iwr|irm|curl|"
+           r"wget)\b).{0,1000}(\biex\b|invoke-expression|\|\s*(cmd|powershell|pwsh)\b)|"
+           r"(\biex\b|invoke-expression).{0,1000}(downloadstring|invoke-webrequest|invoke-restmethod|"
+           r"\b(iwr|irm|curl|wget)\b)", Jel(20, "Netről letöltött szkriptet azonnal futtat")),
+    (None, r"frombase64string.{0,1000}(\biex\b|invoke-expression|reflection\.assembly|\]::load)",
+     Jel(45, "Elrejtett PowerShell-kódot csomagol ki és futtat")),
+    (None, r"\\(chrome|edge|brave-browser|opera software|firefox)\\.{0,300}(\\cookies|local state)|"
+           r"[\"'\\/]login data\b|\bkey4\.db\b|\blogins\.json\b|\bwallet\.dat\b",
+     Jel(45, "A böngészőben mentett jelszavakhoz vagy sütikhez nyúl")),
+    (None, r"\b(exec|eval)\s*\(.{0,200}(b64decode|b85decode|zlib\.decompress|marshal\W{1,4}loads|"
+           r"bytes\.fromhex|lzma\.decompress|\batob\s*\(|string\.fromcharcode)",
+     Jel(45, "Elrejtett kódot csomagol ki és futtat")),
+    (None, r"(?s)\A(?=.*(set-clipboard|setclipboard|pyperclip|clipboard\.|a_clipboard))"
+           r"(?=.*\b(bc1[a-z0-9]{25,60}|0x[a-f0-9]{40}|t[1-9a-z]{33})\b)",
+     Jel(45, "A vágólapra másolt pénztárcacímet a sajátjára cserélheti")),
+    (None, r"set-mppreference\s[^\n]{0,200}-disable\w+\s+(\$true|1)|add-mppreference\s+-exclusion|"
+           r"\bdisableantispyware\b", Jel(45, "Kikapcsolja vagy kijátssza a Windows vírusvédelmét")),
+    (None, r"\bvssadmin(\.exe)?\s+delete\s+shadows|\bwbadmin(\.exe)?\s+delete\s|"
+           r"\bshadowcopy\s+delete\b|recoveryenabled\s+no\b",
+     Jel(60, "Törli a biztonsági másolatokat, ahogy a zsarolóvírusok")),
+    (None, r"\bmsiexec(\.exe)?\b.{0,1000}(?:[\s\"'=]|/i)https?://|\bmshta(\.exe)?\s+\S*https?://",
+     Jel(45, "Netről futtat telepítőt vagy szkriptet")),
+    # A "conhost --headless --width 80" alakot maga a Windows indítja a terminálokhoz, az rendben van
+    (None, r"\bconhost(\.exe)?[\"']?\s+--headless\s+(?!-)\S",
+     Jel(45, "Láthatatlan konzolablakban futtat parancsot")),
+    (PARANCS, r"(\^[a-z]){4,}", OSSZEKUSZALT),
+    # Betűnként összerakott parancs. Dátum formázásához is használják, de ott hat elég
+    (None, r"(?:%\w+:~-?\d+,\d+%.*?){8,}", OSSZEKUSZALT),
+    (None, rf"{IP_CIM}.{{0,1000}}(\biex\b|\|\s*cmd|mshta|start\s)|"
+           rf"(\biex\b|mshta|\bmsiexec\b).{{0,1000}}{IP_CIM}",
+     Jel(35, "Név nélküli, csak számokból álló címről tölt le")),
+    (PARANCS, r"(powershell|mshta|cmd|curl|msiexec|\biex\b).{0,1000}(captcha|not a robot|nem vagyok robot|"
+              r"verification id|cloudflare\W+(verif|security|challenge|ray)|ray id|human verif)",
+     Jel(60, "Álcaptchás átverés parancsa (ClickFix)")),
+]
+
+
 @functools.cache
 def parancs_jelek(nev, parancs):
     """Egy indítóparancs vagy egy szkript szövegének gyanús mintái. A szkriptnél a nev üres."""
-    return [Jel(pont, szoveg) for hol, minta, pont, szoveg in PARANCS_SZABALYOK
+    return [jel for hol, minta, jel in PARANCS_SZABALYOK
             if (hol is None or (nev if hol == PARANCS else nev in hol)) and re.search(minta, parancs, re.I)]
 
 
 KIBONTHATO = Jel(20, "Kódolt PowerShell-parancs, a részleteknél kibontva olvasható")
 KIBONTHATATLAN = Jel(40, "Kódolt PowerShell-parancs, és nem lehet kibontani")
+SVCHOST_K_NELKUL = Jel(60, "svchost.exe a kötelező -k paraméter nélkül")
+OFFICE_INDITOTTA = {nev: Jel(50, f"Office-program indította: {nev}") for nev in OFFICE}
 
 
 def esemeny_jelek(g, esemeny):
@@ -1403,12 +1410,12 @@ def esemeny_jelek(g, esemeny):
     nev, (parancs, szulo, _) = g.nev.lower(), esemeny
     ki = [*parancs_jelek(nev, vizsgalando(parancs))]
     if g.fajta == "futo" and nev == "svchost.exe" and parancs and " -k" not in parancs:
-        ki.append(Jel(60, "svchost.exe a kötelező -k paraméter nélkül"))
+        ki.append(SVCHOST_K_NELKUL)
     if nev in ("powershell.exe", "pwsh.exe") and KODOLT.search(parancs):
         ki.append(KIBONTHATATLAN if KODOLT.search(kibontva(parancs)) else KIBONTHATO)
     szulo = ntpath.basename(szulo).lower()
     if nev in SCRIPT and szulo in OFFICE:
-        ki.append(Jel(50, f"Office-program indította: {szulo}"))
+        ki.append(OFFICE_INDITOTTA[szulo])
     return ki
 
 
@@ -1476,6 +1483,7 @@ def pontoz(g):
             ok(10, g.pe, True)
 
     # --- Mit futtat, ki indította?
+    # Ugyanaz a jel egyszer számít, akárhány indításnál jön elő
     parancsok = dict.fromkeys(j for e in sorted(g.esemenyek) for j in esemeny_jelek(g, e))
     if KIBONTHATATLAN in parancsok:          # ha több parancsa is kódolt, csak a rosszabbik számít
         parancsok.pop(KIBONTHATO, None)
@@ -1968,12 +1976,12 @@ Válaszolj KIZÁRÓLAG ezzel a JSON-nal: {"osszegzes": "..."}"""
 
 
 def sema(**mezok):
-    """JSON-séma: a helyi modell csak ilyen szerkezetű választ adhat."""
-    return {"type": "object", "required": list(mezok), "properties": mezok}
+    """JSON-séma: az AI csak ilyen szerkezetű választ adhat."""
+    return {"type": "object", "required": list(mezok), "properties": mezok, "additionalProperties": False}
 
 
 SZOVEG = {"type": "string"}
-ITELET_SEMA = sema(magyarazat=SZOVEG, itelet={"type": "string", "enum": list(Itelet)})
+ITELET_SEMA = sema(magyarazat=SZOVEG, itelet={"enum": list(Itelet)})
 SZKRIPT_SEMA = sema(mit_csinal=SZOVEG, **{j: {"type": "boolean"} for j in SZKRIPT_JELEK})
 LEIRAS_SEMA = sema(tetelek={"type": "array", "items": sema(id={"type": "integer"}, mi_ez=SZOVEG)})
 
@@ -2027,9 +2035,12 @@ def ai_kerdez(ai, utasitas, adat, szerkezet):
     adat = json.dumps(adat, ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
     if ai.mod == "claude":
         v = post(CLAUDE_URL, {"model": ai.modell, "max_tokens": 8000, "system": utasitas,
-                              "messages": [{"role": "user", "content": adat}]},
+                              "messages": [{"role": "user", "content": adat}],
+                              "output_config": {"format": {"type": "json_schema", "schema": szerkezet}}},
                  {"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"})
-        szoveg = "".join(b.get("text", "") for b in v["content"] if b["type"] == "text")
+        if v["stop_reason"] != "end_turn":       # megtagadta vagy félbehagyta, ilyenkor a JSON sem biztos
+            raise ValueError(f"nem fejezte be: {v['stop_reason']}")
+        szoveg = [b["text"] for b in v["content"] if b["type"] == "text"][-1]
     else:
         szoveg = ollama_kerdez(ai.modell, utasitas, adat, szerkezet)
     return json.loads(szoveg[szoveg.index("{"):szoveg.rindex("}") + 1])
@@ -2058,7 +2069,7 @@ def ai_valasz(ai, utasitas, adat, szerkezet):
         except (OSError, http.client.HTTPException) as e:
             hiba = str(e) or type(e).__name__
             vege, ujra = True, "timed out" not in hiba
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, LookupError, TypeError, AttributeError) as e:
             hiba, vege, ujra = f"használhatatlan válasz ({e})", False, False
         if proba == 2 or not ujra:
             break
